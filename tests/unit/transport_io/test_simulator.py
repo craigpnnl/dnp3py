@@ -306,26 +306,27 @@ class TestChannelPairCommunication:
         assert a.state == ChannelState.CLOSED
         assert a.peer is None
         assert b.peer is None
-        assert await b.read(1) == b"x"
-        assert await b.read(1) == b"y"
         async with asyncio.timeout(0.2):
-            assert await b.read(100) == b""
-            assert await b.read(100) == b""
+            chunks = [await b.read(1), await b.read(1), await b.read(100), await b.read(100)]
+        if chunks != [b"x", b"y", b"", b""]:
+            pytest.fail(f"Expected both queued bytes followed by repeated EOF, got {chunks!r}")
         assert b.state == ChannelState.OPEN
         with pytest.raises(ChannelError, match="No peer connected"):
             await b.write(b"y")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("buffer_size", [1, 2])
     @pytest.mark.parametrize("reconnect", [False, True])
-    async def test_full_queue_eof_does_not_survive_reuse(self, reconnect: bool) -> None:
-        """Reopening or reconnecting starts without a stale peer EOF."""
-        config = SimulatorConfig(buffer_size=1, read_timeout=0.05)
+    async def test_peer_eof_does_not_survive_reuse(self, reconnect: bool, buffer_size: int) -> None:
+        """Start clean whether or not the old queue had room for the EOF marker."""
+        config = SimulatorConfig(buffer_size=buffer_size, read_timeout=0.05)
         a, b = create_channel_pair(config=config)
         await a.open()
         await b.open()
         await a.write(b"x")
         await a.close()
-        assert await b.read(1) == b"x"
+        if await b.read(1) != b"x":
+            pytest.fail("Peer close lost the queued byte")
 
         if reconnect:
             await a.open()
@@ -336,6 +337,44 @@ class TestChannelPairCommunication:
 
         with pytest.raises(ChannelTimeoutError):
             await b.read(1)
+
+    @pytest.mark.asyncio
+    async def test_reconnect_discards_previous_connection_data(self) -> None:
+        """A partially read message and a full queue both belong to the old peer."""
+        a, b = create_channel_pair(config=SimulatorConfig(buffer_size=1, read_timeout=0.2))
+        await a.open()
+        await b.open()
+        await a.write(b"old")
+        await b.read(1)
+        await a.write(b"queued")
+        await a.close()
+
+        await a.open()
+        b.connect_to(a)
+        await a.write(b"fresh")
+        if await b.read(100) != b"fresh":
+            pytest.fail("The first read after reconnect returned stale data")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", [b"", b"old"], ids=["parked", "delayed"])
+    async def test_reconnect_isolates_in_flight_read(self, payload: bytes) -> None:
+        """A read waiting for data or simulating latency belongs to the old connection."""
+        a, b = create_channel_pair(config_b=SimulatorConfig(buffer_size=1, latency=0.01))
+        await a.open()
+        await b.open()
+        if payload:
+            await a.write(payload)
+        pending = asyncio.create_task(b.read(1))
+        await asyncio.sleep(0)  # let the read reach the queue or the latency delay
+        await a.close()
+
+        await a.open()
+        a.connect_to(b)
+        await a.write(b"fresh")
+        async with asyncio.timeout(0.5):
+            old, new = await pending, await b.read(100)
+        if (old, new) != (payload[:1], b"fresh"):
+            pytest.fail(f"Expected separate reads across reconnect, got {old!r} then {new!r}")
 
     @pytest.mark.asyncio
     async def test_reopened_channel_reads_nothing_stale(self) -> None:
