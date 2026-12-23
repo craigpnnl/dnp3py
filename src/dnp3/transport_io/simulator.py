@@ -40,6 +40,7 @@ class SimulatorChannel:
     _peer: "SimulatorChannel | None" = field(default=None, init=False)
     _read_buffer: bytes = field(default=b"", init=False)
     _parked_reads: int = field(default=0, init=False)
+    _peer_closed: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         """Initialize internal state."""
@@ -91,12 +92,14 @@ class SimulatorChannel:
             self._peer = None
             if peer._peer is self:
                 peer._peer = None
-                # Signal EOF to peer
+                # Retain EOF even when the queue has no room for the wake-up sentinel.
+                peer._peer_closed = True
                 with contextlib.suppress(asyncio.QueueFull):
                     peer._read_queue.put_nowait(b"")
 
         # Clear read buffer
         self._read_buffer = b""
+        self._peer_closed = False
         while not self._read_queue.empty():
             try:
                 self._read_queue.get_nowait()
@@ -137,11 +140,16 @@ class SimulatorChannel:
             self._read_buffer = self._read_buffer[max_bytes:]
             return data
 
+        # Deliver queued data before reporting the peer's EOF.
+        if self._peer_closed and self._read_queue.empty():
+            return b""
+
         # Wait for data from queue
+        queue = self._read_queue
         timeout = self.config.read_timeout if self.config.read_timeout > 0 else None
         self._parked_reads += 1
         try:
-            data = await asyncio.wait_for(self._read_queue.get(), timeout=timeout)
+            data = await asyncio.wait_for(queue.get(), timeout=timeout)
         except TimeoutError as e:
             raise ChannelTimeoutError("Read timed out") from e
         finally:
@@ -160,9 +168,10 @@ class SimulatorChannel:
         if self.config.latency > 0:
             await asyncio.sleep(self.config.latency)
 
-        # Return requested amount, buffer the rest
+        # A reconnect during the wait or latency delay starts a new stream.
         if len(data) > max_bytes:
-            self._read_buffer = data[max_bytes:]
+            if queue is self._read_queue:
+                self._read_buffer = data[max_bytes:]
             data = data[:max_bytes]
 
         self._statistics.bytes_received += len(data)
@@ -259,6 +268,14 @@ class SimulatorChannel:
         """
         if self._peer is not None and self._peer is not peer:
             raise ChannelError("Already connected to a different peer")
+
+        # Leave the old queue intact for reads already waiting on its EOF.
+        # A new connection must not inherit queued or partially read bytes.
+        for channel in (self, peer):
+            if channel._peer_closed:
+                channel._read_queue = asyncio.Queue(maxsize=channel.config.buffer_size)
+                channel._read_buffer = b""
+                channel._peer_closed = False
 
         self._peer = peer
         peer._peer = self
