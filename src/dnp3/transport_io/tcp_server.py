@@ -40,7 +40,7 @@ class TcpServerChannel:
 
     _state: ChannelState = field(default=ChannelState.OPEN, init=False)
     _statistics: ChannelStatistics = field(default_factory=ChannelStatistics, init=False)
-    _close_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _close_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Initialize channel state."""

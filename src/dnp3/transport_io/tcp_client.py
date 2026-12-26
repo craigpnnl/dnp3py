@@ -35,7 +35,7 @@ class TcpClientChannel:
     _statistics: ChannelStatistics = field(default_factory=ChannelStatistics, init=False)
     _reader: asyncio.StreamReader | None = field(default=None, init=False)
     _writer: asyncio.StreamWriter | None = field(default=None, init=False)
-    _close_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _close_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
 
     @property
     def state(self) -> ChannelState:
