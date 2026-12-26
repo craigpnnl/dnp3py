@@ -12,6 +12,7 @@ from dnp3.transport_io.channel import (
     TcpConfig,
 )
 from dnp3.transport_io.tcp_client import TcpClientChannel, connect
+from tests.unit.transport_io._close_helpers import assert_concurrent_close_counts_once_and_waits
 
 
 class TestTcpClientChannel:
@@ -668,3 +669,15 @@ class TestCloseIsBounded:
         finally:
             server.close()
             await server.wait_closed()
+
+    async def test_concurrent_close_counts_once_and_waits_for_closed(self) -> None:
+        """A second close() started while the first is still CLOSING waits until CLOSED and counts one disconnect."""
+        server, port, writers = await self._peer_that_never_reads()
+        try:
+            channel = TcpClientChannel(config=TcpConfig(host="127.0.0.1", port=port, close_timeout=2.0))
+            await channel.open()
+            if channel._writer is None:
+                pytest.fail("expected open channel to have a writer")
+            await assert_concurrent_close_counts_once_and_waits(channel, channel._writer)
+        finally:
+            await self._stop(server, writers)
