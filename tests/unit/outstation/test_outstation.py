@@ -225,6 +225,42 @@ class TestDelayMeasure:
         assert response.objects[0].header.group == 52
         assert response.objects[0].header.variation == 2
 
+    def test_delay_measure_reports_measured_processing_delay(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """DELAY_MEASURE reports the measured receipt-to-response delay, not 0 (#146).
+
+        The clock is fully controlled: 100.0 at receipt, 100.125 when the
+        response is built, so the g52v2 value must be exactly 125 ms. The
+        two-value sequence also proves the delay path reads the clock
+        exactly twice (receipt and response); a third read exhausts it.
+        """
+        readings = iter((100.0, 100.125))
+        monkeypatch.setattr("dnp3.outstation.outstation.time.monotonic", lambda: next(readings))
+        outstation = Outstation()
+        request = build_delay_measure_request()
+
+        responses = outstation.process_request(request.to_bytes())
+
+        assert len(responses) == 1
+        block = responses[0].objects[0]
+        assert (block.header.group, block.header.variation) == (52, 2)
+        # data is a 1-byte count followed by the uint16 little-endian delay.
+        delay_ms = int.from_bytes(block.data[1:3], "little")
+        assert delay_ms == 125
+        assert delay_ms != 0
+
+    def test_delay_measure_saturates_at_uint16_maximum(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A processing delay past the g52v2 uint16 range saturates at 65535 ms."""
+        readings = iter((0.0, 100.0))  # 100 s of processing, far past 65535 ms
+        monkeypatch.setattr("dnp3.outstation.outstation.time.monotonic", lambda: next(readings))
+        outstation = Outstation()
+        request = build_delay_measure_request()
+
+        responses = outstation.process_request(request.to_bytes())
+
+        assert len(responses) == 1
+        block = responses[0].objects[0]
+        assert int.from_bytes(block.data[1:3], "little") == 65535
+
     def test_delay_measure_does_not_clear_need_time(self) -> None:
         """DELAY_MEASURE does not clear NEED_TIME (IEEE 1815-2012 4.5.5: only a time write does).
 
