@@ -19,7 +19,7 @@ from dnp3.application.builder import (
     build_unsolicited_response,
 )
 from dnp3.application.fragment import ObjectBlock, RequestFragment, ResponseFragment, Truncation, TruncationReason
-from dnp3.application.header import MAX_APP_SEQUENCE, RESPONSE_HEADER_SIZE
+from dnp3.application.header import MAX_APP_SEQUENCE, REQUEST_HEADER_SIZE, RESPONSE_HEADER_SIZE
 from dnp3.application.parser import parse_request
 from dnp3.application.qualifiers import (
     OBJECT_HEADER_SIZE,
@@ -128,6 +128,10 @@ _VARIATION_TIME_LAN_WRITE = 3
 # DNP3Timestamp is unsigned and TIMESTAMP_SIZE (6) octets wide: the largest
 # value a g50v3 delivery can carry without overflowing DNP3Timestamp.to_bytes.
 _MAX_TIMESTAMP_MS = (1 << (TIMESTAMP_SIZE * 8)) - 1
+
+# g52v2 (time delay fine) carries the delay as a uint16 count of
+# milliseconds, so a measured processing delay above this saturates.
+_MAX_TIME_DELAY_MS = 65535
 
 # Analog output value sizes in bytes, keyed by variation number
 # (parallel to _CROB_BODY_BYTES for CROB).
@@ -967,6 +971,14 @@ class Outstation:
         propagates.
         """
         resolved_peer = peer if peer is not None else UNSPECIFIED_PEER
+        # Receipt instant for DELAY_MEASURE's processing delay (#146,
+        # IEEE 1815-2012 10.3.3.1): taken before parsing so the reported
+        # delay covers the whole request handling, not just dispatch. The
+        # function code is the application header's second octet, so only
+        # a DELAY_MEASURE pays for (or is perturbed by) this clock read;
+        # every other request keeps its exact previous clock behaviour.
+        is_delay_measure = len(data) >= REQUEST_HEADER_SIZE and data[1] == FunctionCode.DELAY_MEASURE
+        received_at = time.monotonic() if is_delay_measure else None
         try:
             request = parse_request(data)
         except Exception:
@@ -975,7 +987,7 @@ class Outstation:
             return [build_null_response(iin=self.iin | IIN.PARAMETER_ERROR)]
 
         try:
-            return self._process_request_fragment(request, resolved_peer, data[2:])
+            return self._process_request_fragment(request, resolved_peer, data[2:], received_at)
         except Exception:
             _log.exception("Unhandled exception dispatching function %s", request.header.function.name)
             if request.header.function in _NO_ACK_FUNCTIONS:
@@ -1008,7 +1020,9 @@ class Outstation:
         for peer in expired:
             del self._record_current_time_instants[peer]
 
-    def _process_request_fragment(self, request: RequestFragment, peer: PeerId, body: bytes) -> list[ResponseFragment]:
+    def _process_request_fragment(
+        self, request: RequestFragment, peer: PeerId, body: bytes, received_at: float | None = None
+    ) -> list[ResponseFragment]:
         """Process a parsed request fragment.
 
         Args:
@@ -1016,6 +1030,9 @@ class Outstation:
             peer: The peer that sent this request (see process_request).
             body: Raw octets after the function code, compared with the
                 SELECT's under IEEE 1815-2012 Table 4-9.
+            received_at: Monotonic receipt instant from process_request,
+                for DELAY_MEASURE's processing delay. None (only from
+                direct internal calls) measures from the handler instead.
 
         Returns:
             List of response fragments. Empty list if no response needed.
@@ -1025,10 +1042,10 @@ class Outstation:
         # Track request sequence
         self._state.sequences.last_request_seq = header.control.seq
 
-        return self._apply_select_sequence_rules(request, peer, body)
+        return self._apply_select_sequence_rules(request, peer, body, received_at)
 
     def _apply_select_sequence_rules(
-        self, request: RequestFragment, peer: PeerId, body: bytes
+        self, request: RequestFragment, peer: PeerId, body: bytes, received_at: float | None = None
     ) -> list[ResponseFragment]:
         """Judge a request against the peer's selection in effect (IEEE 1815-2012 Table 4-9).
 
@@ -1082,7 +1099,7 @@ class Outstation:
 
         if function != FunctionCode.CONFIRM:
             self._state.terminate(peer)
-        return self._dispatch(request, peer)
+        return self._dispatch(request, peer, received_at)
 
     def _refuse_unframed(self, request: RequestFragment, truncation: Truncation) -> list[ResponseFragment]:
         """Answer a request with a block that could not be framed, having executed none of it.
@@ -1106,12 +1123,15 @@ class Outstation:
         """
         return function in (FunctionCode.SELECT, FunctionCode.OPERATE) or function in self._executors(UNSPECIFIED_PEER)
 
-    def _executors(self, peer: PeerId) -> dict[FunctionCode, _Executor]:
+    def _executors(self, peer: PeerId, received_at: float | None = None) -> dict[FunctionCode, _Executor]:
         """The executor of every supported function other than SELECT, OPERATE and CONFIRM.
 
         WRITE and RECORD_CURRENT_TIME are bound to the requesting peer, so a
         g50v3's recorded instant is looked up and consumed under that same
-        peer (see _record_current_time_instants).
+        peer (see _record_current_time_instants). DELAY_MEASURE is bound to
+        this request's receipt instant, so its reported processing delay is
+        measured for this request alone, never shared across peers or
+        nested process_request calls.
         """
         return {
             FunctionCode.READ: self._handle_read,
@@ -1120,7 +1140,7 @@ class Outstation:
             FunctionCode.DIRECT_OPERATE_NO_ACK: _unanswered(partial(self._handle_direct_operate, peer=peer)),
             FunctionCode.COLD_RESTART: _answered(self._handle_cold_restart),
             FunctionCode.WARM_RESTART: _answered(self._handle_warm_restart),
-            FunctionCode.DELAY_MEASURE: _answered(self._handle_delay_measure),
+            FunctionCode.DELAY_MEASURE: _answered(partial(self._handle_delay_measure, received_at=received_at)),
             FunctionCode.RECORD_CURRENT_TIME: _answered(partial(self._handle_record_current_time, peer=peer)),
             FunctionCode.ENABLE_UNSOLICITED: _answered(self._handle_enable_unsolicited),
             FunctionCode.DISABLE_UNSOLICITED: _answered(self._handle_disable_unsolicited),
@@ -1130,7 +1150,9 @@ class Outstation:
             FunctionCode.FREEZE_CLEAR_NO_ACK: _unanswered(partial(self._handle_freeze, clear=True)),
         }
 
-    def _dispatch(self, request: RequestFragment, peer: PeerId) -> list[ResponseFragment]:
+    def _dispatch(
+        self, request: RequestFragment, peer: PeerId, received_at: float | None = None
+    ) -> list[ResponseFragment]:
         """Dispatch a request that is neither SELECT nor OPERATE by function code."""
         header = request.header
         function = header.function
@@ -1138,7 +1160,7 @@ class Outstation:
         if function == FunctionCode.CONFIRM:
             result = self._handle_confirm(request)
             return [result] if result is not None else []
-        execute = self._executors(peer).get(function)
+        execute = self._executors(peer, received_at).get(function)
         if execute is not None:
             return execute(request)
         return [
@@ -2462,16 +2484,25 @@ class Outstation:
         """Handle WARM_RESTART request."""
         return self._build_delay_response(self.handler.warm_restart, request)
 
-    def _handle_delay_measure(self, request: RequestFragment) -> ResponseFragment:
+    def _handle_delay_measure(self, request: RequestFragment, *, received_at: float | None = None) -> ResponseFragment:
         """Handle DELAY_MEASURE request for time sync.
+
+        Reports the measured processing delay: milliseconds from the
+        request's receipt instant (``received_at``, taken in
+        process_request before parsing) to building this response, which
+        the master subtracts when computing propagation delay
+        (IEEE 1815-2012 10.3.3.1). Saturates at the g52v2 uint16 maximum.
+        A None ``received_at`` (direct internal calls only) measures from
+        here, so it reports 0 rather than an invented delay.
 
         Does not clear NEED_TIME: the clock is set at the WRITE that follows
         (IEEE 1815-2012 10.3.3.1 h), and 4.5.5 clears NEED_TIME only on a
         time synchronization message or a written IIN1.4, neither of which
         this request is.
         """
-        # Respond with time delay of 0 (we process immediately)
-        delay_data = (0).to_bytes(2, "little")
+        start = received_at if received_at is not None else time.monotonic()
+        delay_ms = min(max(round((time.monotonic() - start) * 1000), 0), _MAX_TIME_DELAY_MS)
+        delay_data = delay_ms.to_bytes(2, "little")
         header = ObjectHeader.build(
             group=52,
             variation=2,
